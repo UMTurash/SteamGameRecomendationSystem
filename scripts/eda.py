@@ -4,19 +4,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-
-
-def resolve_project_dir() -> Path:
-    for candidate in [SCRIPT_DIR.parent, *SCRIPT_DIR.parents]:
-        if (candidate / "Datasets").is_dir():
-            return candidate
-    return SCRIPT_DIR.parent
-
-
-PROJECT_DIR = resolve_project_dir()
-DATASETS_DIR = PROJECT_DIR / "Datasets"
-EDA_CSV_PATH = DATASETS_DIR / "games_clean_eda.csv"
+from pipeline_common import DATASETS_DIR, EDA_CSV as EDA_CSV_PATH
 OUT_DIR = DATASETS_DIR / "eda_outputs"
 PLOTS_DIR = OUT_DIR / "plots"
 REPORT_PATH = OUT_DIR / "eda_report.txt"
@@ -167,6 +155,20 @@ def main() -> None:
                 fig.savefig(PLOTS_DIR / "price_distribution.png", dpi=160)
                 plt.close(fig)
 
+            # Post-release columns appear ONLY here: they track owners closely, which is exactly why they are leakage.
+            import seaborn as sns
+            post = [c for c in ["Peak CCU", "Positive", "Negative", "Recommendations", "Average playtime forever", "Median playtime forever", "Metacritic score", "owners_min", "Price"] if c in df.columns]
+            if len(post) > 2:
+                corr = df[post].apply(pd.to_numeric, errors="coerce").corr(method="spearman")
+                corr.to_csv(OUT_DIR / "post_release_correlation.csv")
+                plt.figure(figsize=(9, 7), dpi=150); sns.heatmap(corr, annot=True, fmt=".2f", cmap="coolwarm", center=0)
+                plt.title("Spearman correlation: post-release columns vs owners (EDA only, never model features)")
+                plt.tight_layout(); plt.savefig(PLOTS_DIR / "leakage_correlation.png"); plt.close()
+            reg = [c for c in df.columns if str(c).lower().startswith(("price_", "ratio_"))]
+            if reg:   # regional prices cover only a sample of games: analysed as a subset, not forced on every row
+                sub = df[df[reg].notna().any(axis=1)]
+                print(f"Regional price columns: {reg} | rows with values: {len(sub):,} ({len(sub) / len(df):.1%})")
+                sub.groupby("high_ownership")[reg].mean().T.to_csv(OUT_DIR / "regional_prices_by_hit.csv")
             print(f"\nSaved EDA outputs to: {OUT_DIR.resolve()}")
 
 

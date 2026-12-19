@@ -1,168 +1,51 @@
-from pathlib import Path
+"""Step 5: PR curves for all models, validation-based threshold plot, confusion matrices."""
+import json
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.metrics import average_precision_score, precision_recall_curve
+import seaborn as sns
+from sklearn.metrics import average_precision_score, confusion_matrix, precision_recall_curve
+from pipeline_common import *
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-
-
-def resolve_project_dir() -> Path:
-    for candidate in [SCRIPT_DIR.parent, *SCRIPT_DIR.parents]:
-        if (candidate / "Datasets").is_dir():
-            return candidate
-    return SCRIPT_DIR.parent
-
-
-PROJECT_DIR = resolve_project_dir()
-DATASETS_DIR = PROJECT_DIR / "Datasets"
-OUT_BASE = DATASETS_DIR / "model_outputs"
-CSV_DIR = OUT_BASE / "csv"
-ARTIFACTS_DIR = OUT_BASE / "artifacts"
-PREDS_PATH = CSV_DIR / "test_predictions.csv"
-SWEEP_PATH = CSV_DIR / "threshold_sweep.csv"
-PLOT_PATH = ARTIFACTS_DIR / "logreg_threshold_analysis.png"
-
+CSV_DIR, ART_DIR = MODEL_OUT / "csv", MODEL_OUT / "artifacts"
 MODEL_COL = "Logistic Regression"
 
 
 def main() -> None:
-    if not PREDS_PATH.exists() or not SWEEP_PATH.exists():
-        raise FileNotFoundError(
-            f"Expected both {PREDS_PATH} and {SWEEP_PATH}. "
-            "Run train_models.py and evaluate_thresholds.py first."
-        )
+    need = [CSV_DIR / "test_predictions.csv", CSV_DIR / "threshold_sweep_validation.csv", ART_DIR / "chosen_threshold.json"]
+    if any(not p.exists() for p in need):
+        raise FileNotFoundError("Run train_models.py and evaluate_thresholds.py first.")
+    test, sv = pd.read_csv(need[0]), pd.read_csv(need[1])
+    t_star = json.loads(need[2].read_text())["threshold"]
+    y = test["y_true"].to_numpy(); base = y.mean()
 
-    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(1, 2, figsize=(14, 5.2), dpi=150)
+    for c in [c for c in test.columns if c != "y_true"]:
+        pr, rc, _ = precision_recall_curve(y, test[c]); ax[0].plot(rc, pr, label=f"{c} (AP={average_precision_score(y, test[c]):.3f})")
+    ax[0].axhline(base, ls="--", c="gray", label=f"no-skill ({base:.1%})")
+    ax[0].set(xlabel="recall", ylabel="precision", title="Precision-Recall curves on the TEST set (newest games)"); ax[0].legend(fontsize=7)
+    for col, mk in [("precision", "o"), ("recall", "^"), ("f1", "s")]:
+        ax[1].plot(sv["threshold"], sv[col], marker=mk, label=col)
+    ax[1].axvline(t_star, c="green", ls="--", label=f"chosen t={t_star:.2f} (validation)")
+    ax[1].set(xlabel="threshold", title="Threshold sweep on the VALIDATION slice"); ax[1].legend()
+    plt.tight_layout(); plt.savefig(ART_DIR / "model_pr_curves.png"); plt.close()
 
-    preds_df = pd.read_csv(PREDS_PATH)
-    sweep_df = pd.read_csv(SWEEP_PATH)
+    names = ["Baseline (majority)", MODEL_COL, "Random Forest"]
+    fig, ax = plt.subplots(1, 3, figsize=(14, 4), dpi=150)
+    for a, n in zip(ax, names):
+        t = 0.5 if n.startswith("Base") else t_star if n == MODEL_COL else 0.5
+        cm = confusion_matrix(y, (test[n] >= t).astype(int), labels=[0, 1])
+        sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", ax=a, cbar=False, xticklabels=["not hit", "hit"], yticklabels=["not hit", "hit"])
+        a.set(title=f"{n} (t={t:.2f})", xlabel="predicted", ylabel="actual")
+    plt.tight_layout(); plt.savefig(ART_DIR / "confusion_matrices.png"); plt.close()
 
-    y_true = preds_df["y_true"].astype(int).to_numpy()
-    y_prob = preds_df[MODEL_COL].astype(float).to_numpy()
-
-    precision_curve, recall_curve, _ = precision_recall_curve(y_true, y_prob)
-    pr_auc = average_precision_score(y_true, y_prob)
-    base_rate = float(y_true.mean())
-
-    fig, (ax_pr, ax_th) = plt.subplots(1, 2, figsize=(13.5, 5.5), dpi=180)
-    fig.patch.set_facecolor("white")
-
-    # Panel 1: Precision-Recall Curve with operating point markers
-    ax_pr.plot(
-        recall_curve,
-        precision_curve,
-        color="#1f77b4",
-        linewidth=2.2,
-        label=f"PR Curve (PR-AUC = {pr_auc:.4f})",
-    )
-    ax_pr.axhline(
-        base_rate,
-        color="#7f7f7f",
-        linestyle="--",
-        linewidth=1.2,
-        label=f"Test Base Rate ({base_rate * 100:.2f}%)",
-    )
-
-    highlight_specs = [
-        (0.50, "#d95f02", "o", (18, 22), "t=0.50 (Default)"),
-        (0.85, "#2ca02c", "s", (16, 78), "t=0.85 (Sweep)"),
-    ]
-    for target_t, color, marker, offset, label_prefix in highlight_specs:
-        row = sweep_df.iloc[(sweep_df["threshold"] - target_t).abs().argsort()[:1]].iloc[0]
-        ax_pr.scatter(
-            row["recall"],
-            row["precision"],
-            color=color,
-            marker=marker,
-            s=65,
-            zorder=5,
-        )
-        ax_pr.annotate(
-            f"{label_prefix}\nP={row['precision']:.3f}, R={row['recall']:.3f}, F1={row['f1']:.3f}",
-            xy=(row["recall"], row["precision"]),
-            xytext=offset,
-            textcoords="offset points",
-            fontsize=8.5,
-            color=color,
-            fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="none", alpha=0.8),
-            arrowprops=dict(arrowstyle="->", color=color, lw=1.0),
-        )
-
-    ax_pr.set_title("Logistic Regression — Precision-Recall Curve", fontsize=11.5, fontweight="bold")
-    ax_pr.set_xlabel("Recall (True Positive Rate)")
-    ax_pr.set_ylabel("Precision")
-    ax_pr.set_xlim(0.0, 1.02)
-    ax_pr.set_ylim(-0.01, max(0.58, float(precision_curve.max()) * 1.15))
-    ax_pr.grid(True, linestyle=":", alpha=0.5)
-    ax_pr.legend(loc="upper right", frameon=True)
-
-    # Panel 2: Threshold sweep across cutoffs
-    ax_th.plot(
-        sweep_df["threshold"],
-        sweep_df["precision"],
-        marker="o",
-        markersize=4,
-        color="#1f77b4",
-        linewidth=1.8,
-        label="Precision",
-    )
-    ax_th.plot(
-        sweep_df["threshold"],
-        sweep_df["recall"],
-        marker="^",
-        markersize=4,
-        color="#d95f02",
-        linewidth=1.8,
-        label="Recall",
-    )
-    ax_th.plot(
-        sweep_df["threshold"],
-        sweep_df["f1"],
-        marker="s",
-        markersize=4.5,
-        color="#2ca02c",
-        linewidth=2.2,
-        label="F1 Score",
-    )
-    ax_th.axvline(0.50, color="#d95f02", linestyle="--", linewidth=1.1, alpha=0.7)
-    ax_th.axvline(0.85, color="#2ca02c", linestyle="--", linewidth=1.1, alpha=0.7)
-
-    ax_th.set_title("Operating-Point Metrics Across Thresholds", fontsize=11.5, fontweight="bold")
-    ax_th.set_xlabel("Probability Threshold")
-    ax_th.set_ylabel("Score (Precision / Recall / F1)")
-    ax_th.set_xlim(0.03, 0.97)
-    ax_th.set_ylim(-0.02, 1.05)
-    ax_th.grid(True, linestyle=":", alpha=0.5)
-
-    ax_cnt = ax_th.twinx()
-    ax_cnt.plot(
-        sweep_df["threshold"],
-        sweep_df["pred_positives"],
-        color="#7f7f7f",
-        linestyle=":",
-        linewidth=1.5,
-        label="Predicted Positives",
-    )
-    ax_cnt.set_ylabel("Predicted Positives Count", color="#555555")
-    ax_cnt.tick_params(axis="y", colors="#555555")
-
-    lines_1, labels_1 = ax_th.get_legend_handles_labels()
-    lines_2, labels_2 = ax_cnt.get_legend_handles_labels()
-    ax_th.legend(lines_1 + lines_2, labels_1 + labels_2, loc="center right", frameon=True)
-
-    fig.suptitle(
-        f"Steam High-Ownership (>=100k) — Chronological Test Set (n={len(y_true):,}; {base_rate * 100:.2f}% Positives)",
-        fontsize=12.5,
-        fontweight="bold",
-        y=0.98,
-    )
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
-
-    fig.savefig(PLOT_PATH, dpi=180)
-    plt.close(fig)
-    print(f"Saved threshold plot to: {PLOT_PATH.resolve()}")
+    imp = pd.read_csv(CSV_DIR / "rf_feature_importance.csv", index_col=0)["importance"].head(15)[::-1]
+    coef = pd.read_csv(CSV_DIR / "logreg_coefficients.csv", index_col=0)["coefficient"]
+    fig, ax = plt.subplots(1, 2, figsize=(15, 6), dpi=150)
+    imp.plot.barh(ax=ax[0], color="darkorange", title="Random Forest: top 15 features")
+    pd.concat([coef.head(8), coef.tail(8)]).plot.barh(ax=ax[1], color=["crimson"] * 8 + ["seagreen"] * 8, title="Logistic Regression coefficients (red lowers, green raises hit odds)")
+    plt.tight_layout(); plt.savefig(ART_DIR / "feature_importance.png"); plt.close()
+    print(f"Saved plots to {ART_DIR.resolve()}")
 
 
 if __name__ == "__main__":

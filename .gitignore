@@ -1,7 +1,9 @@
+Datasets/*.csv
+Datasets/processed_split/
+Datasets/model_outputs/
+Datasets/cluster_outputs/
+Datasets/rules_outputs/
+Datasets/eda_outputs/
 __pycache__/
-*.py[cod]
-*.egg-info/
+*.pyc
 .venv/
-venv/
-Datasets/
-archive.zip

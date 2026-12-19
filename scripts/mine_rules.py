@@ -4,21 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-
-
-def resolve_project_dir() -> Path:
-    """Find project root containing 'Datasets', defaulting to script parent."""
-    for candidate in [SCRIPT_DIR.parent, *SCRIPT_DIR.parents]:
-        if (candidate / "Datasets").is_dir():
-            return candidate
-    return SCRIPT_DIR.parent
-
-
-PROJECT_DIR = resolve_project_dir()
-DATASETS_DIR = PROJECT_DIR / "Datasets"
-MODEL_CSV_PATH = DATASETS_DIR / "games_clean_model.csv"
-EDA_CSV_PATH = DATASETS_DIR / "games_clean_eda.csv"
+from pipeline_common import DATASETS_DIR, EXCLUDE_CATEGORIES, parse_tokens, EDA_CSV as EDA_CSV_PATH, MODEL_CSV as MODEL_CSV_PATH
 
 OUT_BASE = DATASETS_DIR / "rules_outputs"
 CSV_DIR = OUT_BASE / "csv"
@@ -32,21 +18,6 @@ MAX_ITEMSET_LEN = 3
 TOP_RULES_TO_PRINT = 25
 
 
-def parse_tokens(cell: object) -> list[str]:
-    """Parse comma-separated or list-like strings into unique tokens."""
-    if cell is None or (isinstance(cell, float) and np.isnan(cell)):
-        return []
-    text = str(cell).strip().strip("[]").replace("'", "").replace('"', "")
-    if not text:
-        return []
-    seen: list[str] = []
-    for part in text.split(","):
-        tok = part.strip()
-        if tok and tok not in seen:
-            seen.append(tok)
-    return seen
-
-
 def build_transaction_matrix(df: pd.DataFrame) -> pd.DataFrame:
     """Build a boolean item matrix from Genres, Categories, and catalog flags."""
     cols: dict[str, pd.Series] = {}
@@ -56,7 +27,7 @@ def build_transaction_matrix(df: pd.DataFrame) -> pd.DataFrame:
         cols["trait:free_to_play"] = free_num > 0.5
         cols["trait:paid_game"] = free_num <= 0.5
 
-    if "platform_count" in df.columns:
+    if "platform_count" in df.columns:  # (kept: descriptive trait)
         plat_num = pd.to_numeric(df["platform_count"], errors="coerce").fillna(1)
         cols["trait:multi_platform"] = plat_num >= 2
 
@@ -64,7 +35,8 @@ def build_transaction_matrix(df: pd.DataFrame) -> pd.DataFrame:
         own_num = pd.to_numeric(df["high_ownership"], errors="coerce").fillna(0)
         cols["outcome:high_ownership_100k"] = own_num > 0.5
 
-    for raw_col, prefix in [("Genres", "genre"), ("Categories", "cat")]:
+    # Tags are user-voted AFTER release, so they are a leakage risk for prediction, but fine for descriptive rule mining.
+    for raw_col, prefix in [("Genres", "genre"), ("Categories", "cat"), ("Tags", "tag")]:
         if raw_col not in df.columns:
             continue
         parsed = df[raw_col].apply(parse_tokens)
@@ -74,7 +46,7 @@ def build_transaction_matrix(df: pd.DataFrame) -> pd.DataFrame:
                 counts[t] = counts.get(t, 0) + 1
 
         min_cnt = max(1, int(np.ceil(MIN_SUPPORT * len(df))))
-        kept_tokens = sorted([t for t, c in counts.items() if c >= min_cnt])
+        kept_tokens = sorted([t for t, c in counts.items() if c >= min_cnt and not (prefix == "cat" and t in EXCLUDE_CATEGORIES)])
         for tok in kept_tokens:
             cols[f"{prefix}:{tok}"] = parsed.apply(lambda toks, target=tok: target in toks)
 
@@ -182,7 +154,7 @@ def mine_with_fallback(
 
 
 def main() -> None:
-    source_path = MODEL_CSV_PATH if MODEL_CSV_PATH.exists() else EDA_CSV_PATH
+    source_path = EDA_CSV_PATH if EDA_CSV_PATH.exists() else MODEL_CSV_PATH   # EDA csv has Tags + platform_count
     if not source_path.exists():
         raise FileNotFoundError(
             f"Could not find {MODEL_CSV_PATH} or {EDA_CSV_PATH}. Run clean_dataset.py first."

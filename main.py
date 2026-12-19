@@ -14,7 +14,7 @@ CLEAN_DATA_FILE = DATASETS_DIR / "games_clean_model.csv"
 SPLIT_READY_FILE = DATASETS_DIR / "processed_split" / "X_train.csv"
 LOGREG_ARTIFACT = DATASETS_DIR / "model_outputs" / "artifacts" / "logistic_regression.joblib"
 FEATURE_COLS_ARTIFACT = DATASETS_DIR / "model_outputs" / "artifacts" / "feature_columns.joblib"
-CLUSTER_READY_FILE = DATASETS_DIR / "cluster_outputs" / "csv" / "cluster_profiles_k5.csv"
+CLUSTER_READY_FILE = DATASETS_DIR / "cluster_outputs" / "csv" / "cluster_profiles.csv"
 HIGH_OWN_RULES_FILE = DATASETS_DIR / "rules_outputs" / "csv" / "high_ownership_rules.csv"
 ASSOC_RULES_FILE = DATASETS_DIR / "rules_outputs" / "csv" / "association_rules.csv"
 
@@ -76,9 +76,9 @@ PIPELINE_STEPS: list[tuple[str, str, str, bool]] = [
     ("train_models", "3. Train Models & Save .joblib", "train_models.py", False),
     ("evaluate_thresholds", "4. Evaluate Thresholds", "evaluate_thresholds.py", False),
     ("plot_thresholds", "5. Plot Threshold Curves", "plot_thresholds.py", False),
-    ("cluster_games", "6. Cluster Games (k=5)", "cluster_games.py", False),
+    ("cluster_games", "6. Cluster Games (k by silhouette)", "cluster_games.py", False),
     ("mine_rules", "7. Mine Association Rules", "mine_rules.py", False),
-    ("recommend_for_game", "8. Interactive Game Advisor", "recommend_for_game.py", True),
+    ("recommend_for_game", "8. Interactive Game Advisor (console)", "recommend_for_game.py", True),
 ]
 
 
@@ -86,7 +86,7 @@ class PipelinePopupApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("DS-341 Steam ML Pipeline & Advisor")
-        self.root.geometry("780x580")
+        self.root.geometry("860x600")
         self.is_running = False
 
         self.auto_run_prereqs = tk.BooleanVar(value=True)
@@ -153,6 +153,9 @@ class PipelinePopupApp:
             text="Run Full Batch Pipeline (Steps 1-7)",
             command=self.on_run_full_batch,
         ).pack(side=tk.LEFT)
+
+        ttk.Button(run_bar, text="Run EDA", command=lambda: self._start_worker([("eda.py", False)])).pack(side=tk.LEFT, padx=6)
+        ttk.Button(run_bar, text="Open Web App (Streamlit)", command=self.on_open_web_app).pack(side=tk.LEFT)
 
         ttk.Button(
             run_bar,
@@ -257,6 +260,13 @@ class PipelinePopupApp:
 
         queue.append((script_name, interactive))
         self._start_worker(queue)
+
+    def on_open_web_app(self) -> None:
+        if not check_prerequisites()["clusters"] or not check_prerequisites()["models"]:
+            messagebox.showwarning("Not ready", "Run the pipeline (steps 1-7) first.")
+            return
+        subprocess.Popen([sys.executable, "-m", "streamlit", "run", str(ROOT_DIR / "app.py")], cwd=str(ROOT_DIR))
+        self.append_log("Started Streamlit web app (opens in your browser).")
 
     def on_run_full_batch(self) -> None:
         if self.is_running:
