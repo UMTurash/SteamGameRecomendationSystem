@@ -1,54 +1,112 @@
 from contextlib import redirect_stdout
 from itertools import combinations
-from pathlib import Path
+import time
 import numpy as np
 import pandas as pd
 
-from pipeline_common import DATASETS_DIR, EXCLUDE_CATEGORIES, parse_tokens, EDA_CSV as EDA_CSV_PATH, MODEL_CSV as MODEL_CSV_PATH
+from pipeline_common import (
+    DATASETS_DIR,
+    EDA_CSV as EDA_CSV_PATH,
+    EXCLUDE_CATEGORIES,
+    MODEL_CSV as MODEL_CSV_PATH,
+    parse_tokens,
+)
 
 OUT_BASE = DATASETS_DIR / "rules_outputs"
 CSV_DIR = OUT_BASE / "csv"
 ARTIFACTS_DIR = OUT_BASE / "artifacts"
 REPORT_PATH = ARTIFACTS_DIR / "rules_report.txt"
 
-MIN_SUPPORT = 0.015
-MIN_CONFIDENCE = 0.35
-MIN_LIFT = 1.25
+# Pre-release-only mining thresholds (no post-release Tags to keep rules actionable before launch).
+MIN_SUPPORT = 0.005
+MIN_CONFIDENCE = 0.15
+MIN_LIFT = 1.15
 MAX_ITEMSET_LEN = 3
 TOP_RULES_TO_PRINT = 25
 
 
+def _add_token_columns(
+    cols: dict[str, np.ndarray],
+    series: pd.Series,
+    prefix: str,
+    min_cnt: int,
+    max_items: int | None = None,
+) -> None:
+    """Parse token lists once and populate boolean columns without per-token .apply()."""
+    parsed_rows = [parse_tokens(val) for val in series]
+    counts: dict[str, int] = {}
+    for toks in parsed_rows:
+        for t in toks:
+            counts[t] = counts.get(t, 0) + 1
+
+    candidates = [
+        (t, c)
+        for t, c in counts.items()
+        if c >= min_cnt and not (prefix == "cat" and t in EXCLUDE_CATEGORIES)
+    ]
+    candidates.sort(key=lambda kv: (-kv[1], kv[0]))
+    if max_items is not None:
+        candidates = candidates[:max_items]
+
+    kept_tokens = sorted(t for t, _ in candidates)
+    if not kept_tokens:
+        return
+
+    token_to_col = {tok: np.zeros(len(parsed_rows), dtype=bool) for tok in kept_tokens}
+    for row_idx, toks in enumerate(parsed_rows):
+        for t in set(toks):
+            arr = token_to_col.get(t)
+            if arr is not None:
+                arr[row_idx] = True
+
+    for tok, arr in token_to_col.items():
+        cols[f"{prefix}:{tok}"] = arr
+
+
+def _num_col(df: pd.DataFrame, name: str, default: float = 0.0) -> np.ndarray:
+    if name not in df.columns:
+        return np.full(len(df), default, dtype=float)
+    return pd.to_numeric(df[name], errors="coerce").fillna(default).to_numpy(dtype=float)
+
+
 def build_transaction_matrix(df: pd.DataFrame) -> pd.DataFrame:
-    """Build a boolean item matrix from Genres, Categories, and catalog flags."""
-    cols: dict[str, pd.Series] = {}
+    """Build a boolean item matrix strictly from pre-release traits, Genres, Categories, and outcome."""
+    n = len(df)
+    cols: dict[str, np.ndarray] = {}
 
     if "is_free" in df.columns:
-        free_num = pd.to_numeric(df["is_free"], errors="coerce").fillna(0)
+        free_num = _num_col(df, "is_free", 0.0)
         cols["trait:free_to_play"] = free_num > 0.5
         cols["trait:paid_game"] = free_num <= 0.5
 
-    if "platform_count" in df.columns:  # (kept: descriptive trait)
-        plat_num = pd.to_numeric(df["platform_count"], errors="coerce").fillna(1)
-        cols["trait:multi_platform"] = plat_num >= 2
+    if "platform_count" in df.columns:
+        cols["trait:multi_platform"] = _num_col(df, "platform_count", 1.0) >= 2.0
+
+    if "has_website" in df.columns:
+        cols["trait:has_website"] = _num_col(df, "has_website", 0.0) > 0.5
+
+    if "has_support_url" in df.columns or "has_support_email" in df.columns:
+        sup_url = _num_col(df, "has_support_url", 0.0) > 0.5
+        sup_mail = _num_col(df, "has_support_email", 0.0) > 0.5
+        cols["trait:has_support"] = sup_url | sup_mail
+
+    if "movie_count" in df.columns:
+        cols["trait:has_movies"] = _num_col(df, "movie_count", 0.0) > 0.0
+
+    if "screenshot_count" in df.columns:
+        cols["trait:has_screenshots"] = _num_col(df, "screenshot_count", 0.0) >= 5.0
+
+    if "language_count" in df.columns:
+        cols["trait:multi_lang"] = _num_col(df, "language_count", 1.0) >= 4.0
 
     if "high_ownership" in df.columns:
-        own_num = pd.to_numeric(df["high_ownership"], errors="coerce").fillna(0)
-        cols["outcome:high_ownership_100k"] = own_num > 0.5
+        cols["outcome:high_ownership_100k"] = _num_col(df, "high_ownership", 0.0) > 0.5
 
-    # Tags are user-voted AFTER release, so they are a leakage risk for prediction, but fine for descriptive rule mining.
-    for raw_col, prefix in [("Genres", "genre"), ("Categories", "cat"), ("Tags", "tag")]:
-        if raw_col not in df.columns:
-            continue
-        parsed = df[raw_col].apply(parse_tokens)
-        counts: dict[str, int] = {}
-        for toks in parsed:
-            for t in toks:
-                counts[t] = counts.get(t, 0) + 1
-
-        min_cnt = max(1, int(np.ceil(MIN_SUPPORT * len(df))))
-        kept_tokens = sorted([t for t, c in counts.items() if c >= min_cnt and not (prefix == "cat" and t in EXCLUDE_CATEGORIES)])
-        for tok in kept_tokens:
-            cols[f"{prefix}:{tok}"] = parsed.apply(lambda toks, target=tok: target in toks)
+    min_cnt = max(1, int(np.ceil(MIN_SUPPORT * n)))
+    if "Genres" in df.columns:
+        _add_token_columns(cols, df["Genres"], "genre", min_cnt)
+    if "Categories" in df.columns:
+        _add_token_columns(cols, df["Categories"], "cat", min_cnt)
 
     if not cols:
         raise ValueError("No suitable columns found to construct association rule items.")
@@ -63,7 +121,7 @@ def mine_with_fallback(
     min_lift: float,
     max_len: int,
 ) -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    """Use mlxtend fpgrowth if installed; otherwise compute frequent itemsets/rules directly."""
+    """Use mlxtend fpgrowth when available; otherwise fall back to itemset enumeration."""
     try:
         from mlxtend.frequent_patterns import association_rules, fpgrowth
 
@@ -154,7 +212,8 @@ def mine_with_fallback(
 
 
 def main() -> None:
-    source_path = EDA_CSV_PATH if EDA_CSV_PATH.exists() else MODEL_CSV_PATH   # EDA csv has Tags + platform_count
+    t_start = time.perf_counter()
+    source_path = EDA_CSV_PATH if EDA_CSV_PATH.exists() else MODEL_CSV_PATH
     if not source_path.exists():
         raise FileNotFoundError(
             f"Could not find {MODEL_CSV_PATH} or {EDA_CSV_PATH}. Run clean_dataset.py first."
@@ -191,11 +250,13 @@ def main() -> None:
         own_rules = pd.DataFrame(columns=export_cols)
     own_rules.to_csv(CSV_DIR / "high_ownership_rules.csv", index=False)
 
+    elapsed_s = time.perf_counter() - t_start
     with REPORT_PATH.open("w", encoding="utf-8") as report_file:
         with redirect_stdout(report_file):
             print(f"Source dataset: {source_path} ({len(df):,} rows)")
             print(f"Transaction matrix: {tx_df.shape[0]:,} rows x {tx_df.shape[1]} boolean items")
             print(f"Mining engine: {engine_used}")
+            print(f"Runtime: {elapsed_s:.2f}s")
             print(
                 f"Thresholds: min_support={MIN_SUPPORT}, min_confidence={MIN_CONFIDENCE}, "
                 f"min_lift={MIN_LIFT}, max_len={MAX_ITEMSET_LEN}\n"
@@ -215,7 +276,10 @@ def main() -> None:
             print(f"\nSaved CSVs to:      {CSV_DIR.resolve()}")
             print(f"Saved artifacts to: {ARTIFACTS_DIR.resolve()}")
 
-    print(f"Mined {len(freq_df):,} frequent itemsets and {len(rules_export):,} rules using {engine_used}.")
+    print(
+        f"Mined {len(freq_df):,} frequent itemsets and {len(rules_export):,} rules "
+        f"using {engine_used} in {elapsed_s:.2f}s."
+    )
     print(f"Saved report to: {REPORT_PATH.resolve()}")
 
 

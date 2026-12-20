@@ -1,4 +1,5 @@
 """Streamlit front end. Run the pipeline first (main.py or scripts 1-7), then:  streamlit run app.py"""
+import json
 import sys
 from pathlib import Path
 import pandas as pd
@@ -46,11 +47,29 @@ with t1:
         if not selfpub:
             pub_n = st.number_input("Publisher's previous games", 0, 2000, 0)
             pub_h = st.number_input("...of which hits ", 0, int(max(pub_n, 0)), 0)
-    game = dict(price=price, month=month, required_age=age, windows=int(win), mac=int(mac), linux=int(lin), language_count=langs, audio_count=audio,
-                screenshots=shots, movies=movies, desc_words=words, has_website=int(web), has_support_url=int(surl), has_support_email=int(mail),
-                genres=genres, categories=cats, dev_games=dev_n, dev_hits=dev_h, self_published=int(selfpub), pub_games=pub_n, pub_hits=pub_h)
-    r = full_report(game, A); seg = r["segment_row"]
+    game = dict(
+        price=price, month=month, required_age=age, windows=int(win), mac=int(mac), linux=int(lin),
+        language_count=langs, audio_count=audio, screenshots=shots, movies=movies, desc_words=words,
+        has_website=int(web), has_support_url=int(surl), has_support_email=int(mail),
+        genres=genres, categories=cats, dev_games=dev_n, dev_hits=dev_h,
+        self_published=int(selfpub), pub_games=pub_n, pub_hits=pub_h,
+    )
+
+    game_sig = json.dumps(game, sort_keys=True, default=str)
+    if st.session_state.get("_whatif_game_sig") != game_sig:
+        st.session_state["_whatif_game_sig"] = game_sig
+        st.session_state["whatif_blacklist"] = []
+    blacklist: list[str] = st.session_state.setdefault("whatif_blacklist", [])
+
     st.divider()
+    fc1, fc2, fc3 = st.columns([1.2, 1.2, 1.0])
+    min_ants = 2 if fc1.checkbox("Require at least 2 antecedents (combinations)", value=False) else 1
+    diversify = fc2.checkbox("Diversify repeating antecedents", value=True)
+    top_n = fc3.slider("Max rules to show", 1, 15, 5)
+
+    r = full_report(game, A, min_antecedents=min_ants, diversify_rules=diversify, top_rules=top_n)
+    advice = what_if(game, A, excluded_changes=blacklist)
+    seg = r["segment_row"]
     m1, m2, m3 = st.columns(3)
     m1.metric("Model hit score", f"{r['score'] * 100:.1f}%", f"ranks above {r['percentile']:.0f}% of the newest games")
     m1.progress(min(max(r["percentile"] / 100, 0.0), 1.0))
@@ -58,19 +77,44 @@ with t1:
     m2.metric("Your segment", f"Segment {r['segment']}", f"hit rate {seg['high_ownership'] * 100:.1f}%")
     m2.caption(f"{seg['share_pct']:.1f}% of games | median price ${seg['median_price']:.2f} | typical genres: {seg['top_genres']}")
     m3.metric("Segments found", f"{len(A['profiles'])}", "k chosen by silhouette")
+
     st.subheader("What could move your rank (model re-score, one change at a time)")
-    if r["advice"]:
-        adv = pd.DataFrame(r["advice"]); adv["rank after change"] = adv["new_percentile"].map(lambda v: f"above {v:.0f}% of games")
+    if advice:
+        adv = pd.DataFrame(advice)
+        adv["rank after change"] = adv["new_percentile"].map(lambda v: f"above {v:.0f}% of games")
         adv["gain (percentile pts)"] = adv["gain_points"].round(1)
         st.dataframe(adv[["change", "rank after change", "gain (percentile pts)"]], hide_index=True, width="stretch")
+
+        dc1, dc2 = st.columns([3, 1])
+        to_remove = dc1.selectbox(
+            "Temporarily hide a suggestion (auto-resets if you change any game input)",
+            options=[item["change"] for item in advice],
+            key="whatif_remove_select",
+        )
+        if dc2.button("Hide suggestion", key="whatif_remove_btn", width="stretch"):
+            if to_remove not in st.session_state["whatif_blacklist"]:
+                st.session_state["whatif_blacklist"].append(to_remove)
+                st.rerun()
     else:
         st.write("No single change moves the score by 1+ percentile points.")
+
+    if blacklist:
+        st.caption(f"Temporarily hidden ({len(blacklist)}): {', '.join(blacklist)}")
+        if st.button("Restore hidden suggestions", key="whatif_restore_btn"):
+            st.session_state["whatif_blacklist"] = []
+            st.rerun()
+
     st.caption("These are associations learned from past games, not proof that a change causes more owners.")
     st.subheader("Association rules matching your game")
     if r["rules"].empty:
-        st.write("No mined rule matches (above the support / confidence / lift thresholds).")
+        if min_ants >= 2:
+            st.write("No mined rule with at least 2 antecedents matches this game setup.")
+        else:
+            st.write("No mined rule matches (above the support / confidence / lift thresholds).")
     else:
-        rr = r["rules"][["antecedents_str", "confidence", "lift", "support"]].rename(columns={"antecedents_str": "if your game has..."})
+        cols = ["antecedents_str"] + (["consequents_str"] if "consequents_str" in r["rules"].columns else []) + ["confidence", "lift", "support"]
+        rename_map = {"antecedents_str": "if your game has...", "consequents_str": "then..."}
+        rr = r["rules"][cols].rename(columns=rename_map)
         st.dataframe(rr.round(3), hide_index=True, width="stretch")
     st.info("Educational model. Labels come from SteamSpy estimates. Developers with no track record are scored cautiously, so do not use this to decide funding for small studios.")
 
